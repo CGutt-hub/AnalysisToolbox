@@ -38,20 +38,19 @@ def analyze_intervals(ip: str, target_cols: list[str], metrics_mode: str) -> str
     group_keys = [c for c in target_cols[1:] if c != 'time']
     time_cols = [c for c in target_cols[1:] if c == 'time']
 
-    if not time_cols and 'sfreq' not in df.columns:
-        log_error("Dataset must contain either an explicit 'time' column in target_cols or an 'sfreq' column.")
-        sys.exit(1)
-    
     time_col_name = time_cols[0] if time_cols else None
-    
     sfreq = None
+
     if time_col_name is None:
-        if 'sfreq' not in df.columns or df['sfreq'].null_count() > 0:
-            log_error("Explicit 'sfreq' column missing or contains null values.")
-            sys.exit(1)
-        sfreq = float(df['sfreq'][0])
-        if sfreq <= 0:
-            log_error(f"Invalid sampling frequency sfreq={sfreq}")
+        if 'sfreq' in df.columns and df['sfreq'].null_count() == 0:
+            sfreq = float(df['sfreq'][0])
+            if sfreq <= 0:
+                log_error(f"Invalid sampling frequency sfreq={sfreq}")
+                sys.exit(1)
+        elif event_col in ('latency', 'time', 'timestamp'):
+            time_col_name = event_col
+        else:
+            log_error("Dataset must contain either an explicit 'time' column in target_cols, an 'sfreq' column, or use time-based event columns like 'latency'.")
             sys.exit(1)
 
     records = []
@@ -65,9 +64,12 @@ def analyze_intervals(ip: str, target_cols: list[str], metrics_mode: str) -> str
                 log_error(f"Sub-group {key_dict} contains fewer than 2 events for interval estimation.")
                 sys.exit(1)
             
-            if time_col_name is not None:
+            if time_col_name is not None and time_col_name != event_col:
                 time_events = epoch_df.sort(event_col)[time_col_name].to_numpy()
                 intervals = np.diff(time_events) * 1000.0
+            elif time_col_name == event_col:
+                sorted_events = np.sort(events)
+                intervals = np.diff(sorted_events) * 1000.0
             else:
                 intervals = np.diff(events) / sfreq * 1000.0
 
@@ -95,9 +97,12 @@ def analyze_intervals(ip: str, target_cols: list[str], metrics_mode: str) -> str
             log_error("Dataset contains fewer than 2 events for interval estimation.")
             sys.exit(1)
 
-        if time_col_name is not None:
+        if time_col_name is not None and time_col_name != event_col:
             time_events = df.sort(event_col)[time_col_name].to_numpy()
             intervals = np.diff(time_events) * 1000.0
+        elif time_col_name == event_col:
+            sorted_events = np.sort(events)
+            intervals = np.diff(sorted_events) * 1000.0
         else:
             intervals = np.diff(events) / sfreq * 1000.0
 

@@ -3,7 +3,8 @@ nextflow.enable.dsl=2
 process FINALIZE {
 
     input:
-        val root_signals
+        val master_signals
+        val copy_signals
         val sync_triggers
         val level
 
@@ -50,12 +51,19 @@ process FINALIZE {
         def logFileName    = ""
 
         if (lvlUpper == "L1") {
-            def samplePath = (root_signals[0] instanceof List ? root_signals[0][-1] : root_signals[0]).toString()
+            def flatMaster = master_signals instanceof List ? master_signals.flatten() : [master_signals]
+            def firstMaster = flatMaster[0]
+            if (firstMaster instanceof List || firstMaster.getClass().isArray()) {
+                firstMaster = firstMaster[-1]
+            }
+            def samplePath = firstMaster.toString()
             def sampleName = new java.io.File(samplePath).name
+            
             def prefix     = "${projectNameVal}_"
-            pidStr         = sampleName.startsWith(prefix) ? 
-                             prefix + sampleName.substring(prefix.length()).split("[_\\.-]")[0] : 
-                             sampleName.split("[_\\.-]")[0]
+            if (!sampleName.startsWith(prefix)) {
+                throw new IllegalArgumentException("[${processTag}] CRITICAL: Input file '${sampleName}' violates strict naming convention.")
+            }
+            pidStr = prefix + sampleName.substring(prefix.length()).split("[_\\.-]")[0]
 
             targetRelPath = "${outputDirVal}/${projectNameVal}_l1/${pidStr}"
             logFileName   = "${pidStr}.log"
@@ -64,7 +72,7 @@ process FINALIZE {
             targetRelPath = "${outputDirVal}/${projectNameVal}_l2"
             logFileName   = "${projectNameVal}_l2.log"
         } else {
-            throw new IllegalArgumentException("[${processTag}] Invalid level parameter provided: '${level}'. Must be 'L1' or 'L2'.")
+            throw new IllegalArgumentException("[${processTag}] Invalid level parameter provided: '${level}'.")
         }
 
         def targetRootDir = new java.io.File(launchDir, targetRelPath)
@@ -74,7 +82,12 @@ process FINALIZE {
         }
 
         File targetLogFile = new java.io.File(binDir, logFileName)
-        File globalLog     = new java.io.File(launchDir, "${outputDirVal}/.bin/${projectNameVal}.log")
+        
+        File globalBinDir  = new java.io.File(targetRootDir, "../../.bin")
+        if (!globalBinDir.exists()) {
+            globalBinDir.mkdirs()
+        }
+        File globalLog     = new java.io.File(globalBinDir, "${projectNameVal}.log")
 
         if (lvlUpper == "L1") {
             BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Derived participant ID '${pidStr}' directly from input path.")
@@ -84,38 +97,37 @@ process FINALIZE {
             BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] === Cohort L2 Finalization Initialized ===")
         }
 
-        // STEP 1: Probe validation of incoming signals
-        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 1/3: Probing input signals validation...")
-        def cleanRoot = FU.validateSignals(root_signals, 12L)
-        def cleanSync = FU.validateSignals(sync_triggers, 12L)
+        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 1/2: Probing input signals validation...")
+        
+        def safeMaster = master_signals instanceof List ? master_signals.flatten() : [master_signals]
+        def safeSync   = sync_triggers instanceof List ? sync_triggers.flatten() : (sync_triggers ? [sync_triggers] : [])
 
-        if (cleanRoot.isEmpty() || cleanSync.isEmpty()) {
-            BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [ERROR] [${processTag}] [FINALIZATION] Step 1/3 Failed: Validation probe reported missing or invalid signal/trigger files.")
+        def cleanMaster = FU.validateSignals(safeMaster, 12L)
+        def cleanSync   = lvlUpper == "L2" ? [] : FU.validateSignals(safeSync, 12L)
+
+        if (cleanMaster.isEmpty() || (lvlUpper == "L1" && cleanSync.isEmpty())) {
+            BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [ERROR] [${processTag}] [FINALIZATION] Step 1/2 Failed: Validation probe reported missing master signal or sync trigger files.")
             throw new IllegalStateException("[${processTag}] Step 1 Failed: Signal validation probe failed for ${pidStr}.")
         }
-        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 1/3 Complete: Validation probe succeeded (${cleanRoot.size()} root signals validated).")
 
-        // STEP 2: Promote root signals
-        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 2/3: Probing file promotion...")
-        def promoteRes = FU.promoteSignals(cleanRoot, targetRootDir)
-        if (!promoteRes.success) {
-            BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [ERROR] [${processTag}] [FINALIZATION] Step 2/3 Failed: ${promoteRes.error}")
-            throw new IllegalStateException("[${processTag}] Step 2 Failed: File promotion failed for ${pidStr}. Reason: ${promoteRes.error}")
+        // Kopiert die Masterdatei direkt ins Root des Teilnehmerordners, damit L2 sie sofort findet
+        cleanMaster.each { masterFilePath ->
+            def srcFile = new java.io.File(masterFilePath.toString())
+            if (srcFile.exists()) {
+                def destFile = new java.io.File(targetRootDir, srcFile.name)
+                java.nio.file.Files.copy(srcFile.toPath(), destFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Published master file to root: ${destFile.name}")
+            }
         }
 
-        def promotedFiles = promoteRes.promotedFiles
-        promotedFiles.each { fname ->
-            BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] Promoted signal file: ${fname}")
-        }
-        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 2/3 Complete: Promotion probe succeeded (${promotedFiles.size()} files promoted).")
+        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 1/2 Complete: Validation probe succeeded (${cleanMaster.size()} master validated).")
 
-        // Remove lock file
         if (FU.removeLockFile(binDir)) {
             BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] Gracefully removed log lock file for ${pidStr}")
         }
 
-        // STEP 3: Git Sync Execution
-        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 3/3: Handing off to Git auto-sync operation...")
+        // STEP 2: Git Sync Execution mit Timeout & globalem Logging
+        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 2/2: Handing off to Git auto-sync operation...")
         if (lvlUpper == "L1") {
             BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] === Participant ${pidStr} Finalization Complete ===")
         } else {
@@ -128,16 +140,26 @@ process FINALIZE {
                             "autosync: finalize participant ${pidStr} L1 outputs" : 
                             "autosync: finalize cohort ${projectNameVal} L2 outputs"
                             
-            def gitRes = FU.executeGitSync(BaseGitUtils, gitRoot, targetRelPath, commitMsg)
-            if (gitRes.success) {
-                BaseFileSystemUtils.appendLog(globalLog, "[${lvl}] [INFO] [${processTag}] Git sync completed for ${pidStr}")
-            } else {
-                BaseFileSystemUtils.appendLog(globalLog, "[${lvl}] [WARN] [${processTag}] Git sync failed for ${pidStr} (Non-fatal): ${gitRes.error}")
+            try {
+                def executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+                def future = executor.submit({
+                    return FU.executeGitSync(BaseGitUtils, gitRoot, targetRelPath, commitMsg)
+                } as java.util.concurrent.Callable)
+                
+                def gitRes = future.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                executor.shutdownNow()
+                
+                if (gitRes.success) {
+                    BaseFileSystemUtils.appendLog(globalLog, "[${lvl}] [INFO] [${processTag}] Git sync completed for ${pidStr}")
+                } else {
+                    BaseFileSystemUtils.appendLog(globalLog, "[${lvl}] [WARN] [${processTag}] Git sync failed for ${pidStr} (Non-fatal): ${gitRes.error}")
+                }
+            } catch (Throwable e) {
+                BaseFileSystemUtils.appendLog(globalLog, "[${lvl}] [WARN] [${processTag}] Git sync timed out or failed for ${pidStr} (Non-fatal): ${e.message}")
             }
         } else {
             BaseFileSystemUtils.appendLog(globalLog, "[${lvl}] [INFO] [${processTag}] Git repository root not found. Skipping optional git auto-sync for ${pidStr}")
         }
 
-        // Output parent L1 directory path for L1 batch coordination
         finalized_path_val = (lvlUpper == "L1") ? "${outputDirVal}/${projectNameVal}_l1" : true
 }

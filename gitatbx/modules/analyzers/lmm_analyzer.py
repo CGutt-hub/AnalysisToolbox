@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""
-Linear & Cumulative Link Mixed Models (LMM / CLMM) Analyzer Module.
-Strict fail-fast implementation with generic schema auto-detection.
-"""
+"""Linear & Cumulative Link Mixed Models (LMM / CLMM) Analyzer Module."""
 import sys
 import os
 import re
@@ -11,29 +8,27 @@ import numpy as np
 import polars as pl
 import statsmodels.formula.api as smf
 
-
-def log_info(msg: str) -> None:
-    print(f"[lmm] INFO: {msg}")
-
-
-def log_error(msg: str) -> None:
-    print(f"[lmm] ERROR: {msg}")
-
+def log_info(msg: str) -> None: print(f"[lmm] INFO: {msg}")
+def log_error(msg: str) -> None: print(f"[lmm] ERROR: {msg}")
 
 def ensure_flat_dataframe(df: pl.DataFrame) -> pl.DataFrame:
     list_cols = [c for c, dt in df.schema.items() if isinstance(dt, pl.List)]
     return df.explode(list_cols) if list_cols else df
 
-
 def is_ordinal(series: Any) -> bool:
-    """Check if DV represents discrete ordinal ratings (<= 9 integer steps)."""
     clean_series = series.dropna()
-    if len(clean_series) == 0:
-        return False
+    if len(clean_series) == 0: return False
     unique_vals = np.unique(clean_series)
     is_integer_like = bool(np.all(np.isclose(unique_vals, np.round(unique_vals))))
     return is_integer_like and len(unique_vals) <= 9
 
+def get_val(series, key, default=float('nan')):
+    """Safely extract metrics from statsmodels summary dictionaries."""
+    try:
+        val = series[key]
+        return float(val) if not np.isnan(val) else default
+    except (KeyError, TypeError):
+        return default
 
 def run_mixed_model(files: List[str], dep_var: str, pred_var: str, group_col: str) -> str:
     dfs = []
@@ -41,8 +36,7 @@ def run_mixed_model(files: List[str], dep_var: str, pred_var: str, group_col: st
         if os.path.exists(f) and os.path.getsize(f) > 12:
             try:
                 pl_df = pl.read_parquet(f)
-                pl_df = ensure_flat_dataframe(pl_df)
-                dfs.append(pl_df)
+                dfs.append(ensure_flat_dataframe(pl_df))
             except Exception as e:
                 log_error(f"Could not read parquet file {f}: {e}")
                 sys.exit(1)
@@ -51,45 +45,36 @@ def run_mixed_model(files: List[str], dep_var: str, pred_var: str, group_col: st
             sys.exit(1)
 
     df = pl.concat(dfs, how='diagonal_relaxed') if len(dfs) > 1 else dfs[0]
-    pred_cols = list(dict.fromkeys(re.findall(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b', pred_var)))
+    
+    potential_vars = set(re.findall(r'\b[a-zA-Z_][a-zA-Z0-9_]*\b', pred_var))
+    pred_cols = [v for v in potential_vars if v in df.columns]
 
-    # --- STRICT FAIL-FAST SCHEMA VALIDATION ---
     if not pred_cols:
-        log_error("CRITICAL: No valid predictor variables provided.")
+        log_error("CRITICAL: No valid predictor variables found in dataset matching the formula.")
         sys.exit(1)
 
     if group_col not in df.columns or dep_var not in df.columns:
         log_error(f"CRITICAL: Missing grouping '{group_col}' or DV '{dep_var}' in schema.")
         sys.exit(1)
 
-    missing_preds = [pv for pv in pred_cols if pv not in df.columns]
-    if missing_preds:
-        log_error(f"CRITICAL: Predictor(s) {missing_preds} missing from columns.")
-        sys.exit(1)
-
     model_vars = list(dict.fromkeys([dep_var] + pred_cols + [group_col]))
-    for v in model_vars:
-        if df[v].null_count() > 0:
-            log_error(f"CRITICAL: Model variable '{v}' contains null values.")
-            sys.exit(1)
-
-    pdf = df.select(model_vars).to_pandas()
+    
+    pdf = df.select(model_vars).to_pandas().dropna()
+    
     if len(pdf) < 5 or pdf[group_col].nunique() < 2:
-        log_error(f"CRITICAL: Insufficient rows ({len(pdf)}) or groups ({pdf[group_col].nunique()}).")
+        log_error(f"CRITICAL: Insufficient valid rows ({len(pdf)}) or groups ({pdf[group_col].nunique()}).")
         sys.exit(1)
 
     rhs_formula = pred_var.replace(',', ' + ')
     formula = f"{dep_var} ~ {rhs_formula}"
     use_ordinal = is_ordinal(pdf[dep_var])
-
     records: List[Dict[str, Any]] = []
 
     if use_ordinal:
-        log_info(f"Detected ordinal DV '{dep_var}'. Running Cumulative Link Mixed Model (CLMM)...")
+        log_info(f"Detected ordinal DV '{dep_var}'. Running CLMM...")
         try:
-            import bambi as bmb  # type: ignore
-            import arviz as az   # type: ignore
-
+            import bambi as bmb 
+            import arviz as az   
             pdf[dep_var] = pdf[dep_var].astype(int)
             bmb_formula = f"{dep_var} ~ {rhs_formula} + (1 + {rhs_formula} | {group_col})"
             model = bmb.Model(bmb_formula, pdf, family="ordinal")
@@ -113,7 +98,6 @@ def run_mixed_model(files: List[str], dep_var: str, pred_var: str, group_col: st
                 'p_val': 0.001 if (row['hdi_2.5%'] > 0 or row['hdi_97.5%'] < 0) else 0.1,
                 'sig': '***' if (row['hdi_2.5%'] > 0 or row['hdi_97.5%'] < 0) else 'ns'
             } for idx, row in summary_df.iterrows()]
-
         except Exception as e:
             log_error(f"CRITICAL: CLMM fitting failed: {e}")
             sys.exit(1)
@@ -121,58 +105,61 @@ def run_mixed_model(files: List[str], dep_var: str, pred_var: str, group_col: st
     else:
         log_info(f"Detected continuous DV '{dep_var}'. Running Gaussian LMM...")
         model_fit = None
-
-        # Step 1: Attempt Random Slope Model
-        try:
-            log_info(f"Attempting random slope model for '{formula}'...")
-            slope_model = smf.mixedlm(formula, pdf, groups=pdf[group_col], re_formula=f"~ {rhs_formula}")
-            res = slope_model.fit(maxiter=200, method="lbfgs")
-            if res.converged:
-                model_fit = res
-            else:
-                log_info("Random slope (lbfgs) did not converge. Retrying with Powell optimizer...")
-                res = slope_model.fit(maxiter=200, method="powell")
+        
+        for use_slopes in [True, False]:
+            try:
+                re_form = f"~ {rhs_formula}" if use_slopes else None
+                slope_model = smf.mixedlm(formula, pdf, groups=pdf[group_col], re_formula=re_form)
+                res = slope_model.fit(maxiter=300, method="lbfgs")
+                if not res.converged:
+                    res = slope_model.fit(maxiter=300, method="powell")
+                
                 if res.converged:
                     model_fit = res
-        except Exception as e:
-            log_info(f"Random slope fit raised exception: {e}")
+                    break
+            except Exception:
+                continue
 
-        # Step 2: Fall back to Random Intercept Model if Random Slope failed to converge
-        if model_fit is None or not model_fit.converged:
-            log_info("Random slope fit failed to converge. Falling back to Random Intercept model...")
+        if model_fit is None:
             try:
                 intercept_model = smf.mixedlm(formula, pdf, groups=pdf[group_col])
-                res = intercept_model.fit(maxiter=200, method="lbfgs")
+                res = intercept_model.fit(maxiter=300, method="lbfgs")
                 if res.converged:
                     model_fit = res
                 else:
-                    log_info("Random intercept (lbfgs) did not converge. Retrying with Powell optimizer...")
-                    res = intercept_model.fit(maxiter=200, method="powell")
-                    if res.converged:
-                        model_fit = res
+                    res = intercept_model.fit(maxiter=300, method="powell")
+                    if res.converged: model_fit = res
             except Exception as e:
                 log_error(f"CRITICAL: Random intercept execution failure: {e}")
                 sys.exit(1)
 
         if model_fit is None or not model_fit.converged:
-            log_error(f"CRITICAL: MixedLM fit failed to converge for formula '{formula}' across all models and optimizers.")
+            log_error(f"CRITICAL: MixedLM fit failed to converge for formula '{formula}'")
             sys.exit(1)
 
-        records = [{
-            'term': str(p),
-            'coef': round(float(model_fit.params[p]), 4),
-            'std_err': round(float(model_fit.bse[p]), 4),
-            'z_stat': round(float(model_fit.tvalues[p]) if hasattr(model_fit, 'tvalues') else float(model_fit.zvalues[p]), 4),
-            'p_val': round(float(model_fit.pvalues[p]), 4),
-            'sig': '***' if model_fit.pvalues[p] < 0.001 else '**' if model_fit.pvalues[p] < 0.01 else '*' if model_fit.pvalues[p] < 0.05 else 'ns'
-        } for p in model_fit.params.index]
+        for p in model_fit.params.index:
+            pval = get_val(model_fit.pvalues, p, 1.0)
+            records.append({
+                'term': str(p),
+                'coef': round(get_val(model_fit.params, p), 4),
+                'std_err': round(get_val(model_fit.bse, p), 4),
+                'z_stat': round(get_val(getattr(model_fit, 'tvalues', getattr(model_fit, 'zvalues', {})), p), 4),
+                'p_val': round(pval, 4),
+                'sig': '***' if pval < 0.001 else '**' if pval < 0.01 else '*' if pval < 0.05 else 'ns'
+            })
 
         pdf['lmm_fit_fixed'] = model_fit.predict(pdf)
-        pdf['lmm_fit_group'] = model_fit.fittedvalues
-        pdf['lmm_residual']  = model_fit.resid
+        
+        # Safely compute fitted values and residuals, falling back to fixed predictions if covariance is singular
+        try:
+            pdf['lmm_fit_group'] = model_fit.fittedvalues
+        except Exception:
+            pdf['lmm_fit_group'] = pdf['lmm_fit_fixed']
+            
+        pdf['lmm_residual'] = pdf[dep_var] - pdf['lmm_fit_group']
 
     base = os.path.splitext(os.path.basename(files[0]))[0]
-    preds_slug = "_".join(pred_cols)
+    preds_slug = "_".join(pred_cols)[:50]
 
     summary_path = os.path.join(os.getcwd(), f"{base}_lmm_{dep_var}_{preds_slug}_summary.parquet")
     pl.DataFrame(records).write_parquet(summary_path, compression='gzip')
@@ -183,7 +170,6 @@ def run_mixed_model(files: List[str], dep_var: str, pred_var: str, group_col: st
     log_info(f"Saved row-level predictions to: {out_path}")
     print(out_path)
     return out_path
-
 
 if __name__ == '__main__':
     args = sys.argv[1:]

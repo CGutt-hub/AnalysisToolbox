@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Atomic Processor: Normalizes feature columns within participant groups (Z-scoring).
+Atomic Processor: Normalizes feature columns within participant groups or globally (Z-scoring).
+Preserves original feature columns and appends '_normalized' suffix to standardized columns.
 Saves standardized parquet and writes destination file path to stdout.
 """
 import sys
@@ -9,7 +10,6 @@ import polars as pl
 
 
 def log_info(msg: str) -> None:
-    # Suppress stderr for routine logs to avoid false runner [ERROR] tags
     pass
 
 
@@ -44,7 +44,9 @@ def main() -> None:
         log_error(f"CRITICAL: Parquet parsing failure: {e}")
         sys.exit(1)
 
-    if group_col not in df.columns:
+    use_grouping = group_col.lower() not in ['none', 'null', 'false', '']
+
+    if use_grouping and group_col not in df.columns:
         log_error(f"CRITICAL: Group column '{group_col}' missing from schema.")
         sys.exit(1)
 
@@ -55,13 +57,19 @@ def main() -> None:
 
     exprs = []
     for f in feature_cols:
-        mean_col = pl.col(f).mean().over(group_col)
-        std_col = pl.col(f).std().over(group_col)
+        if use_grouping:
+            mean_col = pl.col(f).mean().over(group_col)
+            std_col = pl.col(f).std().over(group_col)
+        else:
+            mean_col = pl.col(f).mean()
+            std_col = pl.col(f).std()
+
+        # Keeps original column 'f' intact and appends '_normalized'
         exprs.append(
             pl.when(std_col > 1e-8)
             .then((pl.col(f) - mean_col) / std_col)
             .otherwise(0.0)
-            .alias(f)
+            .alias(f"{f}_normalized")
         )
 
     df_scaled = df.with_columns(exprs)
@@ -70,7 +78,6 @@ def main() -> None:
     out_file = os.path.join(os.getcwd(), f"{base}_standardized.parquet")
     df_scaled.write_parquet(out_file, compression='zstd')
 
-    # Output file location MUST be printed last on stdout for Nextflow capture
     print(out_file)
 
 

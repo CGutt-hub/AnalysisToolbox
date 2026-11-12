@@ -77,27 +77,50 @@ def compute_spectrum(ip: str, target_cols: list[str], max_freq: float) -> str:
     fmask = (_f_ref >= 1.0) & (_f_ref <= max_freq)
     freq_vals = _f_ref[fmask]
 
+    # Define frequency bands (Hz) in fixed order (low to high)
+    freq_bands = [
+        ('delta', (1.0, 4.0)),
+        ('theta', (4.0, 8.0)),
+        ('alpha', (8.0, 12.0)),
+        ('beta', (12.0, 30.0)),
+        ('gamma', (30.0, max_freq))
+    ]
+    
     records = []
     
     if group_keys:
         grouped = df.group_by(group_keys)
         for keys, epoch_df in grouped:
             key_dict = dict(zip(group_keys, keys if isinstance(keys, tuple) else [keys]))
+            
             for ch in channels:
+                # Add channel to key_dict
+                key_dict['channel'] = ch
                 signal_arr = epoch_df[ch].to_numpy()
                 _, psd = scipy_welch(signal_arr, fs=sfreq, nperseg=nperseg)
-                for f, p in zip(freq_vals, psd[fmask]):
-                    row = key_dict.copy()
-                    row['channel'] = ch
-                    row['frequency'] = float(f)
-                    row['power'] = float(p)
-                    records.append(row)
+                psd_values = psd[fmask]
+                
+                # Compute power for each frequency band
+                for band, (low, high) in freq_bands:
+                    band_mask = (freq_vals >= low) & (freq_vals <= high)
+                    band_power = psd_values[band_mask].mean() if np.any(band_mask) else 0.0
+                    key_dict[f"{band}_power"] = float(band_power)
+                
+                records.append(key_dict.copy())
     else:
         for ch in channels:
             signal_arr = df[ch].to_numpy()
             _, psd = scipy_welch(signal_arr, fs=sfreq, nperseg=nperseg)
-            for f, p in zip(freq_vals, psd[fmask]):
-                records.append({'channel': ch, 'frequency': float(f), 'power': float(p)})
+            psd_values = psd[fmask]
+            
+            # Aggregate power by frequency band
+            for band, (low, high) in freq_bands.items():
+                band_mask = (freq_vals >= low) & (freq_vals <= high)
+                band_power = psd_values[band_mask].mean() if np.any(band_mask) else 0.0
+                records.append({
+                    'channel': ch,
+                    f"{band}_freq": float(band_power)
+                })
 
     if not records:
         log_error("No PSD estimates were computed.")

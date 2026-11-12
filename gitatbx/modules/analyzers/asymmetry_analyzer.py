@@ -7,9 +7,7 @@ def log_error(msg: str): print(f"[asymmetry] ERROR: {msg}")
 def compute_asymmetry(ip: str, 
                       target_cols: list[str],
                       pairs: list[tuple[str, str]], 
-                      mode: str,
-                      value_col: str,
-                      channel_col: str) -> str:
+                      mode: str) -> str:
     log_info(f"Asymmetry analysis execution: {ip}, pairs={pairs}, mode={mode}")
     
     if not os.path.exists(ip) or os.path.getsize(ip) <= 12:
@@ -38,61 +36,85 @@ def compute_asymmetry(ip: str,
         log_error("Input dataset is empty.")
         sys.exit(1)
 
+    # Filter out 'frequency' from target_cols (for backward compatibility)
+    target_cols = [c for c in target_cols if c != 'frequency']
     missing_targets = [c for c in target_cols if c not in df.columns]
     if missing_targets:
         log_error(f"Declared target/metadata columns missing from dataset: {missing_targets}")
         sys.exit(1)
 
-    if value_col not in df.columns:
-        log_error(f"Target value column '{value_col}' missing from dataset.")
+    # Validate channel_col
+    # Ensure 'channel' column exists (from spectrum_analyzer.py output)
+    if 'channel' not in df.columns:
+        log_error("Column 'channel' missing from dataset. Ensure input is from spectrum_analyzer.py.")
         sys.exit(1)
 
-    if channel_col not in df.columns:
-        log_error(f"Target channel/region column '{channel_col}' missing from dataset.")
+    if df['channel'].null_count() > 0:
+        log_error("Null values detected in 'channel' column.")
         sys.exit(1)
 
-    if df[value_col].null_count() > 0 or np.isnan(df[value_col].to_numpy()).any():
-        log_error(f"Null or NaN values detected in target value column '{value_col}'. Imputation disabled.")
+    # Define frequency bands and their corresponding columns (must match spectrum_analyzer.py) in fixed order (low to high)
+    freq_bands = [
+        ('delta', 'delta_power'),
+        ('theta', 'theta_power'),
+        ('alpha', 'alpha_power'),
+        ('beta', 'beta_power'),
+        ('gamma', 'gamma_power')
+    ]
+    
+    # Ensure required columns are present
+    required_cols = ['condition', 'epoch_id']
+    missing_cols = [col for col in required_cols if col not in df.columns]
+    if missing_cols:
+        log_error(f"Required columns missing from dataset: {missing_cols}")
         sys.exit(1)
-
-    if df[channel_col].null_count() > 0:
-        log_error(f"Null values detected in target channel column '{channel_col}'.")
-        sys.exit(1)
-
-    group_keys = [c for c in target_cols if c in ('condition', 'epoch_id', 'frequency', 'participant_id')]
-    if not group_keys:
-        log_error("No valid grouping keys found in target_cols to compute pair comparisons.")
-        sys.exit(1)
+    
+    group_keys = [c for c in required_cols if c in df.columns]
 
     records = []
     grouped = df.group_by(group_keys)
 
     for keys, sub_df in grouped:
         key_dict = dict(zip(group_keys, keys if isinstance(keys, tuple) else [keys]))
-        ch_val_map = dict(zip(sub_df[channel_col].to_list(), sub_df[value_col].to_list()))
+        
+        # Process each frequency band in fixed order (low to high)
+        for band, freq_col in freq_bands:
+            if freq_col not in sub_df.columns:
+                log_info(f"Frequency band column '{freq_col}' not found in dataset. Skipping.")
+                continue
+            
+            ch_val_map = dict(zip(sub_df['channel'].to_list(), sub_df[freq_col].to_list()))
+            
+            # Store asymmetry values for each pair
+            pair_asymmetries = []
+            
+            for pair in pairs:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    log_error(f"Invalid pair format encountered: {pair}. Expected 2-element tuple or list.")
+                    sys.exit(1)
+                left, right = pair
+                if left in ch_val_map and right in ch_val_map:
+                    v_left = float(ch_val_map[left])
+                    v_right = float(ch_val_map[right])
 
-        for pair in pairs:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                log_error(f"Invalid pair format encountered: {pair}. Expected 2-element tuple or list.")
-                sys.exit(1)
-            left, right = pair
-            if left in ch_val_map and right in ch_val_map:
-                v_left = float(ch_val_map[left])
-                v_right = float(ch_val_map[right])
-
-                if mode == 'log':
-                    if v_left <= 0 or v_right <= 0:
-                        log_error(f"Log asymmetry encountered non-positive value: {left}={v_left}, {right}={v_right}")
-                        sys.exit(1)
-                    asym = np.log(v_right) - np.log(v_left)
-                elif mode == 'subtraction':
-                    asym = v_left - v_right
-
-                row = key_dict.copy()
-                row['pair'] = f"{left}_{right}"
-                row['asymmetry'] = float(asym)
-                row['mode'] = mode
-                records.append(row)
+                    if mode == 'log':
+                        if v_left <= 0 or v_right <= 0:
+                            log_error(f"Log asymmetry encountered non-positive value: {left}={v_left}, {right}={v_right}")
+                            sys.exit(1)
+                        asym = np.log(v_right) - np.log(v_left)
+                    elif mode == 'subtraction':
+                        asym = v_left - v_right
+                    
+                    pair_asymmetries.append(asym)
+            
+            # Average asymmetry across all pairs for this frequency band
+            if pair_asymmetries:
+                key_dict[f"{band}_asym"] = float(np.mean(pair_asymmetries))
+        
+        # Add metadata
+        key_dict['pair'] = f"{pairs[0][0]}_{pairs[0][1]}"  # Assuming one pair
+        key_dict['mode'] = mode
+        records.append(key_dict)
 
     if not records:
         log_error("No pair matching succeeded for asymmetry computation.")
@@ -107,8 +129,8 @@ def compute_asymmetry(ip: str,
     return out_file
 
 if __name__ == '__main__':
-    if len(sys.argv) != 7:
-        log_error(f"CRITICAL: Exact parameters required (received {len(sys.argv)-1}, expected 6): <input.parquet> <target_cols_str> <pairs_str> <mode> <value_col> <channel_col>")
+    if len(sys.argv) < 6 or len(sys.argv) > 7:
+        log_error(f"CRITICAL: Exact parameters required (received {len(sys.argv)-1}, expected 5 or 6): <input.parquet> <target_cols_str> <pairs_str> <mode> <channel_col> [value_col]")
         sys.exit(1)
         
     input_file = sys.argv[1]
@@ -135,7 +157,7 @@ if __name__ == '__main__':
         sys.exit(1)
 
     mode = sys.argv[4].strip(" '\"\\")
-    val_col = sys.argv[5].strip(" '\"\\")
-    ch_col = sys.argv[6].strip(" '\"\\")
+    ch_col = sys.argv[5].strip(" '\"\\")
 
-    compute_asymmetry(input_file, target_cols=target_cols, pairs=pairs_list, mode=mode, value_col=val_col, channel_col=ch_col)
+    # Call compute_asymmetry without channel_col
+    compute_asymmetry(input_file, target_cols=target_cols, pairs=pairs_list, mode=mode)

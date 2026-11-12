@@ -69,10 +69,6 @@ abstract class BaseGitUtils {
         new File(gitRoot, ".git/rebase-apply").deleteDir()
     }
 
-    /**
-     * Cross-process lock wrapper ensuring both intra-JVM thread safety and inter-process OS locking
-     * so concurrent participant finalizations wait for each other cleanly.
-     */
     private static <T> T withCrossProcessGitLock(File gitRoot, Closure<T> action) {
         if (!gitRoot) throw new RuntimeException("CRITICAL: Git root is null.")
 
@@ -94,15 +90,13 @@ abstract class BaseGitUtils {
             )
 
             int retries = 0
-            int maxRetries = 1200 // Wait up to 5 minutes for competing processes
+            int maxRetries = 1200
 
             while (retries < maxRetries) {
                 try {
                     lock = channel.tryLock()
                     if (lock != null) break
-                } catch (OverlappingFileLockException e) {
-                    // Lock held by another thread or JVM
-                }
+                } catch (OverlappingFileLockException e) {}
                 retries++
                 Thread.sleep(250)
             }
@@ -132,7 +126,8 @@ abstract class BaseGitUtils {
 
             executeGit(["git", "rm", "-r", "--cached", "--ignore-unmatch", "--", cleanBin], inheritedEnv, gitRoot)
 
-            def addAll = executeGit(["git", "add", "-A", cleanOutput], inheritedEnv, gitRoot)
+            // Added '-f' to force-add ignored results paths
+            def addAll = executeGit(["git", "add", "-f", "-A", cleanOutput], inheritedEnv, gitRoot)
             if (addAll.exit != 0) {
                 throw new RuntimeException("Git bootstrap add failed: ${addAll.out}")
             }
@@ -167,7 +162,8 @@ abstract class BaseGitUtils {
             
             String cleanPath = resolveRepoRelativePath(gitRoot, relativePath)
 
-            def addCmd = executeGit(["git", "add", "-A", cleanPath], inheritedEnv, gitRoot)
+            // Added '-f' to force-add ignored paths like EV_results
+            def addCmd = executeGit(["git", "add", "-f", "-A", cleanPath], inheritedEnv, gitRoot)
             if (addCmd.exit != 0) {
                 throw new RuntimeException("Git add failed for path '${cleanPath}' (raw: '${relativePath}'): ${addCmd.out}")
             }
@@ -199,7 +195,8 @@ abstract class BaseGitUtils {
         withCrossProcessGitLock(gitRoot) {
             def inheritedEnv = System.getenv().collect { k, v -> "${k}=${v}" } + ["GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=echo", "SSH_ASKPASS=echo"]
             
-            def addAll = executeGit(["git", "add", "-A"], inheritedEnv, gitRoot)
+            // Added '-f' to force-add repository-wide
+            def addAll = executeGit(["git", "add", "-f", "-A"], inheritedEnv, gitRoot)
             if (addAll.exit != 0) {
                 throw new RuntimeException("Git repository-wide add failed: ${addAll.out}")
             }

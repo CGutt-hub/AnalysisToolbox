@@ -23,8 +23,12 @@ class TableManager {
             if (!fileName || fileName.trim().isEmpty()) return null
 
             def rawStem = fileName.replaceAll(/\.[^.]+$/, '')
-            def prefixMatcher = rawStem =~ /^([a-zA-Z0-9]+_[0-9]+)/
-            return prefixMatcher.find() ? prefixMatcher.group(1) : null
+            def prefixMatcher = rawStem =~ /^([a-zA-Z0-9]+_[a-zA-Z0-9]+)/
+            if (prefixMatcher.find()) {
+                return prefixMatcher.group(1)
+            }
+            def fallbackMatcher = rawStem =~ /^([^_]+_[^_]+)/
+            return fallbackMatcher.find() ? fallbackMatcher.group(1) : null
         } catch (Throwable ignored) {
             return null
         }
@@ -35,7 +39,7 @@ class TableManager {
      */
     static String deriveSignalSuffix(Object incomingSignal) {
         def rawList = flattenCollection(incomingSignal)
-        if (rawList.isEmpty() || rawList[0] == null) return null
+        if (rawList.isEmpty() || rawList[-1] == null) return null
 
         try {
             String fileName = new java.io.File(rawList[-1].toString()).name
@@ -57,7 +61,7 @@ class TableManager {
      */
     static List<String> resolveCohortSignalFiles(Object participantDirs, String signalSuffix, java.io.File launchDir) {
         def dirList = flattenCollection(participantDirs)
-        if (dirList.isEmpty()) return []
+        if (dirList.isEmpty() || !signalSuffix) return []
 
         def cleanSuffix = signalSuffix.endsWith('.parquet') ? signalSuffix : "${signalSuffix}.parquet"
         List<String> resolvedFiles = []
@@ -65,7 +69,8 @@ class TableManager {
         for (Object rawDir : dirList) {
             if (rawDir == null) continue
             def relPathStr = rawDir.toString().trim()
-            def pDir = relPathStr.startsWith('/') ? new java.io.File(relPathStr) : new java.io.File(launchDir, relPathStr)
+            def rawFile = new java.io.File(relPathStr)
+            def pDir = rawFile.isAbsolute() ? rawFile : new java.io.File(launchDir, relPathStr)
 
             if (!pDir.exists() || !pDir.isDirectory()) continue
 
@@ -73,8 +78,11 @@ class TableManager {
             java.io.File matchedFile = null
             for (java.io.File candDir : searchDirs) {
                 if (candDir.exists() && candDir.isDirectory()) {
-                    matchedFile = candDir.listFiles().find { java.io.File diskFile ->
-                        diskFile.isFile() && diskFile.name.endsWith(".parquet") && diskFile.name.endsWith(cleanSuffix)
+                    def filesOnDisk = candDir.listFiles()
+                    if (filesOnDisk != null) {
+                        matchedFile = filesOnDisk.find { java.io.File diskFile ->
+                            diskFile.isFile() && diskFile.name.endsWith(cleanSuffix)
+                        }
                     }
                     if (matchedFile) break
                 }
@@ -158,6 +166,10 @@ class TableManager {
      * Executes DuckDB Cohort Concatenation with Key Column Addition (NATIVE_CHANNEL_L2).
      */
     static String executeCohortConcatenation(List<String> cleanFiles, String localOutputPath, String keyColumnName = "participant_id") {
+        if (!cleanFiles || cleanFiles.isEmpty()) {
+            return "No valid input files provided for cohort concatenation."
+        }
+
         try {
             SqlUtils.withConnection { java.sql.Connection conn ->
                 List<String> selectQueries = []
@@ -170,7 +182,24 @@ class TableManager {
                     }
                     def escFile = SqlUtils.escapePath(file)
                     def escPid  = SqlUtils.escapeSql(pId)
-                    selectQueries.add("SELECT '${escPid}' AS ${keyColumnName}, * FROM read_parquet('${escFile}')")
+
+                    boolean hasKeyCol = false
+                    def checkStmt = conn.prepareStatement("DESCRIBE SELECT * FROM read_parquet('${escFile}') LIMIT 0")
+                    try {
+                        def rs = checkStmt.executeQuery()
+                        while (rs.next()) {
+                            if (rs.getString("column_name").equalsIgnoreCase(keyColumnName)) {
+                                hasKeyCol = true
+                                break
+                            }
+                        }
+                        rs.close()
+                    } finally {
+                        checkStmt.close()
+                    }
+
+                    def excludeClause = hasKeyCol ? " EXCLUDE (${keyColumnName})" : ""
+                    selectQueries.add("SELECT '${escPid}' AS ${keyColumnName}, *${excludeClause} FROM read_parquet('${escFile}')")
                 }
                 def unionQuery = selectQueries.join(" UNION ALL ")
                 def escOut     = SqlUtils.escapePath(localOutputPath)

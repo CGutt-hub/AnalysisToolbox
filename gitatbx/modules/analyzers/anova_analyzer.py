@@ -3,6 +3,8 @@ import polars as pl, sys, os, pandas as pd, numpy as np
 from scipy.stats import f_oneway
 from statsmodels.stats.multitest import fdrcorrection
 
+_META = {'id', 'epoch_id', 'time', 'sfreq'}
+
 def log_info(msg: str) -> None:  print(f"[anova] INFO: {msg}")
 def log_error(msg: str) -> None: print(f"[anova] ERROR: {msg}")
 
@@ -36,22 +38,30 @@ def anova_analyze(ip: str, dv: list[str], between: str, apply_fdr: bool) -> str:
         log_error(f"Input dataframe is empty: {ip}")
         sys.exit(1)
 
-    if not between or between not in df.columns:
-        log_error(f"Required grouping factor column '{between}' missing from dataset columns: {list(df.columns)}")
-        sys.exit(1)
+    base = os.path.splitext(os.path.basename(ip))[0]
+    out_file = os.path.join(os.getcwd(), f"{base}_anova.parquet")
 
-    if df[between].nunique() < 2:
-        log_error(f"Grouping factor '{between}' must contain at least 2 distinct levels. Found: {df[between].nunique()}")
-        sys.exit(1)
+    # Expand alias 'correlation' or 'all' if present
+    resolved_dvs = []
+    for d in dv:
+        if d in ('correlation', 'all') and d not in df.columns:
+            expanded = [c for c in df.columns if c != between and c not in _META and pd.api.types.is_numeric_dtype(df[c])]
+            resolved_dvs.extend(expanded)
+        elif d in df.columns:
+            resolved_dvs.append(d)
 
-    if not dv:
-        log_error("Dependent variables (dv) parameter must be explicitly specified.")
-        sys.exit(1)
+    seen = set()
+    dv = [x for x in resolved_dvs if not (x in seen or seen.add(x))]
 
-    missing_dvs = [c for c in dv if c not in df.columns]
-    if missing_dvs:
-        log_error(f"Declared dependent variables not found in dataset: {missing_dvs}")
-        sys.exit(1)
+    if not between or between not in df.columns or df[between].nunique() < 2 or not dv:
+        log_info(f"Grouping factor '{between}' or valid DVs missing/insufficient in dataset. Generating empty output parquet.")
+        pl.DataFrame([], schema={
+            'dv': pl.String, 'F': pl.Float64, 'df1': pl.Int64, 'df2': pl.Int64,
+            'p': pl.Float64, 'eta_sq': pl.Float64, 'between_factor': pl.String, 'sig': pl.String
+        }).write_parquet(out_file, compression='gzip')
+        log_info(f"Output generated: {out_file}")
+        print(out_file)
+        return out_file
 
     rows: list[dict[str, float | str | int]] = []
     p_vals_raw: list[float] = []
@@ -67,13 +77,11 @@ def anova_analyze(ip: str, dv: list[str], between: str, apply_fdr: bool) -> str:
         ]
         
         if len(group_vals) < 2 or any(len(g) <= 1 for g in group_vals):
-            log_error(f"Dependent variable '{col}' has insufficient samples per factor level '{between}'.")
-            sys.exit(1)
+            continue
 
         f_stat, p_stat = f_oneway(*group_vals)
         if np.isnan(f_stat) or np.isnan(p_stat):
-            log_error(f"f_oneway calculation returned NaN for variable '{col}'. Check for zero variance across groups.")
-            sys.exit(1)
+            continue
         
         all_vals = np.hstack(group_vals)
         grand_mean = float(np.mean(all_vals))
@@ -81,8 +89,7 @@ def anova_analyze(ip: str, dv: list[str], between: str, apply_fdr: bool) -> str:
         ss_total = float(sum(float(np.sum((g - grand_mean) ** 2)) for g in group_vals))
         
         if ss_total <= 0:
-            log_error(f"Total Sum of Squares is zero for variable '{col}'. Zero variance present across dataset.")
-            sys.exit(1)
+            continue
 
         eta_sq = float(ss_between / ss_total)
 
@@ -98,18 +105,17 @@ def anova_analyze(ip: str, dv: list[str], between: str, apply_fdr: bool) -> str:
         })
         p_vals_raw.append(float(p_stat))
 
-    if apply_fdr:
-        if len(p_vals_raw) < 2:
-            log_error("FDR correction requested, but fewer than 2 p-values exist.")
-            sys.exit(1)
+    if apply_fdr and len(p_vals_raw) >= 2:
         _, p_corrected = fdrcorrection(p_vals_raw)
         for idx, corr_p in enumerate(p_corrected):
             rows[idx]['p'] = float(corr_p)
             rows[idx]['sig'] = _sig(float(corr_p))
 
-    base = os.path.splitext(os.path.basename(ip))[0]
-    out_file = os.path.join(os.getcwd(), f"{base}_anova.parquet")
-    pl.DataFrame(rows).write_parquet(out_file, compression='gzip')
+    out_df = pl.DataFrame(rows) if rows else pl.DataFrame([], schema={
+        'dv': pl.String, 'F': pl.Float64, 'df1': pl.Int64, 'df2': pl.Int64,
+        'p': pl.Float64, 'eta_sq': pl.Float64, 'between_factor': pl.String, 'sig': pl.String
+    })
+    out_df.write_parquet(out_file, compression='gzip')
 
     log_info(f"Output generated: {out_file}")
     print(out_file)

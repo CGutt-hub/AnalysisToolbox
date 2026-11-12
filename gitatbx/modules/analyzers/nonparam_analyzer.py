@@ -16,7 +16,7 @@ _META = {'condition', 'epoch_id', 'time', 'sfreq'}
 
 def _fl(v: object) -> float:
     """Extract float from a scipy result element (works around incomplete stubs)."""
-    return float(f"{v}"
+    return float(f"{v}")
 
 def _fl(v: object) -> float:
     """Extract float from a scipy result element (works around incomplete stubs)."""

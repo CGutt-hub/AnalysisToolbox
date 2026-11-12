@@ -2,29 +2,30 @@ nextflow.enable.dsl=2
 
 process NATIVE_MODULE {
     input:
-        val env_exe          // Explicit, valid binary path
-        val script           // Explicit, existing script path
-        path(input_parquet)  // Staged input parquet file
-        val plot_type        // Optional metadata tag
-        val level_tag        // Must be explicitly 'L1' or 'L2'
-        val extraParams      // Dynamic parameter string
+        val env_exe          
+        val script           
+        path(input_parquet)  
+        val plot_type        
+        val level_tag        
+        val extraParams      
 
     output:
         path("*.parquet"), emit: signal
 
     script:
-        // ---------------------------------------------------------------------
-        // CLASS LOADER FOR EXTERNAL PARSER
-        // ---------------------------------------------------------------------
         def parserFile = moduleDir.resolve('../lib/argsParser.groovy').toFile()
+        def namingUtilsFile = moduleDir.resolve('../lib/SignalNamingUtils.groovy').toFile()
+        
         if (!parserFile.exists()) {
-            throw new java.io.FileNotFoundException("[NATIVE_MODULE] CRITICAL: 'argsParser.groovy' missing at '${parserFile.absolutePath}'")
+            throw new java.io.FileNotFoundException("[NATIVE_MODULE] CRITICAL: 'argsParser.groovy' missing.")
         }
+        if (!namingUtilsFile.exists()) {
+            throw new java.io.FileNotFoundException("[NATIVE_MODULE] CRITICAL: 'SignalNamingUtils.groovy' missing.")
+        }
+        
         Class ArgsParser = new GroovyClassLoader(Thread.currentThread().getContextClassLoader()).parseClass(parserFile)
+        Class SNU = new GroovyClassLoader(Thread.currentThread().getContextClassLoader()).parseClass(namingUtilsFile)
 
-        // ---------------------------------------------------------------------
-        // STRICT PARAMETER VALIDATION (FAIL FAST)
-        // ---------------------------------------------------------------------
         if (env_exe == null || env_exe.toString().trim().isEmpty()) {
             throw new IllegalArgumentException("[NATIVE_MODULE] CRITICAL: 'env_exe' parameter is NULL or EMPTY.")
         }
@@ -54,38 +55,7 @@ process NATIVE_MODULE {
 
         def scriptName         = targetScriptFile.name
         def resolvedScriptPath = targetScriptFile.absolutePath
-        def moduleTag          = scriptName.replaceAll(/(_processor|_analyzer)?\.[^.]+$/, '')
 
-        // ---------------------------------------------------------------------
-        // STRICT PATH & LOG DESTINATION DERIVATION
-        // ---------------------------------------------------------------------
-        def isL2          = (level == 'L2')
-        def inputFileName = input_parquet.name
-        def rawStem       = inputFileName.replaceAll(/\.[^.]+$/, '')
-        
-        def contextFolderName = ""
-        def logBaseName       = ""
-
-        if (isL2) {
-            def l2FolderVal   = params.l2_folder ? params.l2_folder.toString().trim() : "${params.project_name}_l2"
-            contextFolderName = l2FolderVal
-            logBaseName       = "${params.project_name}_l2.log"
-        } else {
-            def prefixMatcher = rawStem =~ /^([a-zA-Z0-9]+_[0-9]+)/
-            if (!prefixMatcher.find()) {
-                throw new IllegalArgumentException("[NATIVE_MODULE] CRITICAL: L1 input file '${inputFileName}' does not conform to expected prefix pattern ('<PROJECT>_<ID>').")
-            }
-            def filePrefix    = prefixMatcher.group(1)
-            contextFolderName = "${params.project_name}_l1/${filePrefix}"
-            logBaseName       = "${filePrefix}.log"
-        }
-
-        def contextDirPath = new java.io.File("${workflow.launchDir}/${params.output_dir}/${contextFolderName}/.bin").getCanonicalPath()
-        def textLogPath    = "${contextDirPath}/${logBaseName}"
-
-        // ---------------------------------------------------------------------
-        // PARAMETER SANITIZATION (EXPLICIT CLOSURE PARAMETERS)
-        // ---------------------------------------------------------------------
         def parsedParams = ArgsParser.parse(extraParams)
         def rawArgs      = parsedParams.extraArgsStr ?: ""
         
@@ -98,6 +68,41 @@ process NATIVE_MODULE {
             }
             .trim()
 
+        def isL2          = (level == 'L2')
+        
+        // Robust extraction of the primary single input file path for atomic scripts
+        def primaryInput  = (input_parquet instanceof List || input_parquet.getClass().isArray()) ? input_parquet[0] : input_parquet
+        def inputFileName = primaryInput instanceof java.nio.file.Path ? primaryInput.getFileName().toString() : new java.io.File(input_parquet.toString()).name
+        def rawStem       = inputFileName.replaceAll(/\.[^.]+$/, '')
+        
+        def contextFolderName = ""
+        def logBaseName       = ""
+        def filePrefix        = ""
+
+        if (isL2) {
+            def l2FolderVal   = params.l2_folder ? params.l2_folder.toString().trim() : "${params.project_name}_l2"
+            contextFolderName = l2FolderVal
+            logBaseName       = "${params.project_name}_l2.log"
+            filePrefix        = params.project_name.toString().trim()
+        } else {
+            def prefixMatcher = rawStem =~ /^([a-zA-Z0-9]+_[0-9]+)/
+            if (!prefixMatcher.find()) {
+                throw new IllegalArgumentException("[NATIVE_MODULE] CRITICAL: L1 input file '${inputFileName}' does not conform to expected prefix pattern ('<PROJECT>_<ID>').")
+            }
+            filePrefix        = prefixMatcher.group(1)
+            contextFolderName = "${params.project_name}_l1/${filePrefix}"
+            logBaseName       = "${filePrefix}.log"
+        }
+
+        def contextDirPath = new java.io.File("${workflow.launchDir}/${params.output_dir}/${contextFolderName}/.bin").getCanonicalPath()
+        def textLogPath    = "${contextDirPath}/${logBaseName}"
+
+        def targetFilename = SNU.getTargetFilenameFromTask(filePrefix, task.process, "parquet")
+        def processAlias   = task.process ? task.process.tokenize(':').last() : "NATIVE_MODULE"
+
+        // Ensure atomic scripts receive exactly ONE primary input file argument
+        def inputFilesArg = primaryInput.toString()
+
         """
         #!/bin/bash
         set -e -o pipefail
@@ -105,9 +110,10 @@ process NATIVE_MODULE {
         CONTEXT_DIR="${contextDirPath}"
         TXT_LOG="${textLogPath}"
         LOCK_FILE="\${TXT_LOG}.lock"
-        MOD_TAG="${moduleTag}"
+        MOD_TAG="${processAlias}"
         LEVEL_TAG="${level}"
         EXEC_BIN="${activeEnvExe}"
+        TARGET_FILENAME="${targetFilename}"
 
         mkdir -p "\$CONTEXT_DIR"
 
@@ -125,7 +131,6 @@ process NATIVE_MODULE {
             ) 200>>"\$LOCK_FILE"
         }
 
-        # FAIL FAST BASH CHECK: Binary existence and executable permission
         if [ ! -f "\$EXEC_BIN" ]; then
             log_entry "ERROR" "Python executable missing: '\$EXEC_BIN'"
             echo "FATAL: [NATIVE_MODULE] Binary path '\$EXEC_BIN' does not exist." >&2
@@ -138,19 +143,18 @@ process NATIVE_MODULE {
             exit 1
         fi
 
-        log_entry "INFO" "Executing: \${EXEC_BIN} ${resolvedScriptPath} ${input_parquet} ${extraArgsString}"
+        log_entry "INFO" "Executing: \${EXEC_BIN} ${resolvedScriptPath} ${inputFilesArg} ${extraArgsString}"
 
         TEMP_STDERR=\$(mktemp)
         TEMP_STDOUT=\$(mktemp)
 
         set +e
-        PYTHONUNBUFFERED=1 "\${EXEC_BIN}" "${resolvedScriptPath}" "${input_parquet}" ${extraArgsString} >"\$TEMP_STDOUT" 2>"\$TEMP_STDERR"
+        PYTHONUNBUFFERED=1 "\${EXEC_BIN}" "${resolvedScriptPath}" ${inputFilesArg} ${extraArgsString} >"\$TEMP_STDOUT" 2>"\$TEMP_STDERR"
         EXIT_CODE=\$?
         set -e
 
         TS=\$(date '+%Y-%m-%d %H:%M:%S.%3N')
 
-        # Stream stdout line-by-line as [INFO]
         if [ -s "\$TEMP_STDOUT" ]; then
             (
                 flock -x 200
@@ -159,7 +163,6 @@ process NATIVE_MODULE {
             ) 200>>"\$LOCK_FILE"
         fi
 
-        # Stream stderr line-by-line as [ERROR]
         if [ -s "\$TEMP_STDERR" ]; then
             (
                 flock -x 200
@@ -168,7 +171,6 @@ process NATIVE_MODULE {
             ) 200>>"\$LOCK_FILE"
         fi
 
-        # FAIL FAST: Forward script error trace directly to stderr
         if [ \$EXIT_CODE -ne 0 ]; then
             log_entry "ERROR" "Script returned error code \$EXIT_CODE."
             echo "FATAL: [NATIVE_MODULE] Execution failed in script '${scriptName}'" >&2
@@ -177,52 +179,42 @@ process NATIVE_MODULE {
             exit \$EXIT_CODE
         fi
 
-        # Extract targeted output file path from stdout
         GENERATED_FILE=\$(tail -n 1 "\$TEMP_STDOUT" | tr -d '\\r\\n')
         rm -f "\$TEMP_STDOUT" "\$TEMP_STDERR"
 
-        # FAIL FAST: Validate output existence explicitly
         if [ -z "\$GENERATED_FILE" ] || [ ! -f "\$GENERATED_FILE" ]; then
             log_entry "ERROR" "Module exited 0 but produced no valid output path. Output string: '\$GENERATED_FILE'"
             echo "FATAL: [NATIVE_MODULE] '${scriptName}' failed to generate valid Parquet output: '\$GENERATED_FILE'" >&2
             exit 1
         fi
 
-        # METADATA INJECTION VIA EMBEDDED DUCKDB IN PYTHON BINARY
         PLOT_TYPE_VAL="${plot_type ?: ''}"
-        if [ -n "\$PLOT_TYPE_VAL" ]; then
-            if ! "\$EXEC_BIN" -c "import duckdb" >/dev/null 2>&1; then
-                log_entry "ERROR" "Python environment '\$EXEC_BIN' is missing required 'duckdb' package."
-                echo "FATAL: [NATIVE_MODULE] Python package 'duckdb' required for metadata injection but missing in \$EXEC_BIN." >&2
-                exit 1
-            fi
-
-            TEMP_META_PARQUET=\$(mktemp --suffix=.parquet)
-            
-            "\$EXEC_BIN" -c "
+        "\$EXEC_BIN" -c "
 import duckdb
 conn = duckdb.connect()
 conn.execute('''
     COPY (SELECT * FROM read_parquet('\$GENERATED_FILE')) 
-    TO '\$TEMP_META_PARQUET' 
-    (FORMAT PARQUET, COMPRESSION 'ZSTD', KV_METADATA {'plot_type': '\$PLOT_TYPE_VAL'})
+    TO './\$TARGET_FILENAME' 
+    (FORMAT PARQUET, COMPRESSION 'ZSTD', KV_METADATA {'plot_type': '${plot_type ?: ''}'})
 ''')
 "
-            mv "\$TEMP_META_PARQUET" "\$GENERATED_FILE"
-            log_entry "INFO" "Injected plot_type metadata via Python DuckDB (ZSTD)."
-        fi
 
-        OUTPUT_FILENAME=\$(basename "\$GENERATED_FILE")
-        cp "\$GENERATED_FILE" "\$CONTEXT_DIR/\$OUTPUT_FILENAME"
-        log_entry "INFO" "Procedure output stored in: \$CONTEXT_DIR/\$OUTPUT_FILENAME"
+        # 1. Saubere Zieldatei ins .bin-Verzeichnis kopieren
+        cp "./\$TARGET_FILENAME" "\$CONTEXT_DIR/\$TARGET_FILENAME"
+        log_entry "INFO" "Procedure output stored and published as pipeline-driven file: \$CONTEXT_DIR/\$TARGET_FILENAME"
 
-        # RELOCATE SUMMARY FILES TO PARTICIPANT ROOT DIRECTORY
-        PARTICIPANT_ROOT=\$(dirname "\$CONTEXT_DIR")
+        # 2. Summary-Dateien umbenennen und ins .bin-Verzeichnis kopieren
+        NEW_SUMMARY_NAME="\$(basename "\$TARGET_FILENAME" .parquet)_summary.parquet"
         for summary_file in *_summary.parquet; do
-            if [ -f "\$summary_file" ]; then
-                mv "\$summary_file" "\$PARTICIPANT_ROOT/"
-                log_entry "INFO" "Moved summary file to participant root: \$PARTICIPANT_ROOT/\$(basename "\$summary_file")"
+            if [ -s "\$summary_file" ]; then
+                mv "\$summary_file" "\$NEW_SUMMARY_NAME"
+                cp "\$NEW_SUMMARY_NAME" "\$CONTEXT_DIR/\$NEW_SUMMARY_NAME"
+                log_entry "INFO" "Renamed and moved summary file into .bin: \$CONTEXT_DIR/\$NEW_SUMMARY_NAME"
             fi
         done
+
+        # 3. ULTIMATIVE BEREINIGUNG: Lösche im WorkDir alles außer dem finalen Ziel und dem Summary,
+        # damit Nextflow NIEMALS kanonische Dateien emittiert oder in Root-Ordner publiziert!
+        find . -maxdepth 1 -name "*.parquet" ! -name "\$TARGET_FILENAME" ! -name "\$NEW_SUMMARY_NAME" -delete
         """
 }

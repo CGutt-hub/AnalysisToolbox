@@ -169,8 +169,13 @@ class SqlUtils {
         if (filePaths == null || filePaths.isEmpty()) {
             throw new IllegalArgumentException("[SqlUtils] FATAL: Cannot build union query for empty file list.")
         }
+
+        def cleanPaths = filePaths.findAll { it != null && !it.trim().isEmpty() }
+        if (cleanPaths.isEmpty()) {
+            throw new IllegalArgumentException("[SqlUtils] FATAL: Cannot build union query for empty or null file list.")
+        }
         
-        def escapedPaths = filePaths.collect { String path -> "'${escapePath(path)}'" }.join(", ")
+        def escapedPaths = cleanPaths.collect { String path -> "'${escapePath(path)}'" }.join(", ")
         def escapedOut   = escapePath(outputAbsolutePath)
         def selectClause = distinct ? "SELECT DISTINCT * " : "SELECT * "
 
@@ -195,6 +200,10 @@ class SqlUtils {
         if (filePaths == null || filePaths.isEmpty()) {
             throw new IllegalArgumentException("[SqlUtils] FATAL: Cannot build join query for empty file list.")
         }
+        def cleanPaths = filePaths.findAll { it != null && !it.trim().isEmpty() }
+        if (cleanPaths.isEmpty()) {
+            throw new IllegalArgumentException("[SqlUtils] FATAL: Cannot build join query for empty or null file list.")
+        }
         if (!joinKey || joinKey.trim().isEmpty()) {
             throw new IllegalArgumentException("[SqlUtils] FATAL: An explicit 'joinKey' parameter must be provided.")
         }
@@ -204,38 +213,54 @@ class SqlUtils {
             throw new IllegalArgumentException("[SqlUtils] FATAL: Invalid 'scaleTag' ('${scaleTag}'). Must be explicitly set to 'continuous' or 'discrete'.")
         }
 
-        def escapedKey = escapeSql(joinKey.trim())
+        def rawJoinKey = joinKey.trim()
+        def escapedKey = escapeSql(rawJoinKey)
 
-        if (filePaths.size() == 1) {
-            def escapedFile = escapePath(filePaths[0])
+        if (cleanPaths.size() == 1) {
+            def escapedFile = escapePath(cleanPaths[0])
             def escapedOut  = escapePath(outputAbsolutePath)
             return "COPY (SELECT * FROM read_parquet('${escapedFile}')) TO '${escapedOut}' (FORMAT PARQUET, COMPRESSION 'ZSTD')"
         }
 
-        // 1. Inspect schemas and verify joinKey exists in all input files
+        // 1. Inspect schemas via ResultSet metadata directly (fast, case-exact, driver-agnostic)
         List<List<String>> fileColumns = []
-        for (int i = 0; i < filePaths.size(); i++) {
-            def escaped = escapePath(filePaths[i])
-            List<Map<String, Object>> describeRes = executeSelectQuery(conn, "DESCRIBE SELECT * FROM read_parquet('${escaped}')")
-            List<String> cols = describeRes.collect { it.get("column_name")?.toString() }.findAll { it != null }
-            
-            if (!cols.contains(escapedKey)) {
-                throw new IllegalStateException("Schema Error: Explicit join key '${escapedKey}' was not found in input file #${i + 1} (${filePaths[i]}).")
+        for (int i = 0; i < cleanPaths.size(); i++) {
+            def escaped = escapePath(cleanPaths[i])
+            List<String> cols = []
+            Statement stmt = null
+            ResultSet rs = null
+            try {
+                stmt = conn.createStatement()
+                rs = stmt.executeQuery("SELECT * FROM read_parquet('${escaped}') LIMIT 0")
+                def metaData = rs.getMetaData()
+                int colCount = metaData.getColumnCount()
+                for (int c = 1; c <= colCount; c++) {
+                    cols.add(metaData.getColumnName(c))
+                }
+            } finally {
+                try { rs?.close() } catch (Throwable ignored) {}
+                try { stmt?.close() } catch (Throwable ignored) {}
+            }
+
+            def matchedKey = cols.find { it.equalsIgnoreCase(rawJoinKey) }
+            if (!matchedKey) {
+                throw new IllegalStateException("Schema Error: Explicit join key '${rawJoinKey}' was not found in input file #${i + 1} (${cleanPaths[i]}).")
             }
             fileColumns.add(cols)
         }
 
-        // 2. Build SELECT list (Keep key once from t1, deduct duplicate column names across secondary files)
+        // 2. Build SELECT list (Keep join key from t1, deduct duplicate column names case-insensitively from secondary files)
         List<String> selectExpressions = []
-        Set<String> seenColumns = new HashSet<>()
+        Set<String> seenColumnsLower = new HashSet<>()
 
-        for (int i = 0; i < filePaths.size(); i++) {
+        for (int i = 0; i < cleanPaths.size(); i++) {
             String alias = "t${i + 1}"
             List<String> cols = fileColumns[i]
 
             for (String col : cols) {
-                if (!seenColumns.contains(col)) {
-                    seenColumns.add(col)
+                String lowerCol = col.toLowerCase()
+                if (!seenColumnsLower.contains(lowerCol)) {
+                    seenColumnsLower.add(lowerCol)
                     def escapedCol = escapeSql(col)
                     selectExpressions.add("${alias}.\"${escapedCol}\"")
                 }
@@ -243,17 +268,15 @@ class SqlUtils {
         }
 
         // 3. Construct JOIN Query based on discrete vs continuous scale mode
-        def firstEscapedPath = escapePath(filePaths[0])
+        def firstEscapedPath = escapePath(cleanPaths[0])
         StringBuilder fromClause = new StringBuilder()
         fromClause.append("read_parquet('${firstEscapedPath}') t1")
 
-        // Continuous scale uses FULL OUTER JOIN (preserves all metric timestamps, pads non-overlapping points with NaN)
-        // Discrete scale uses LEFT OUTER JOIN (matches categorical equivalence classes, broadcasts condition metadata)
         String sqlJoinType = (mode == "continuous") ? "FULL OUTER JOIN" : "LEFT OUTER JOIN"
 
-        for (int i = 1; i < filePaths.size(); i++) {
+        for (int i = 1; i < cleanPaths.size(); i++) {
             String alias = "t${i + 1}"
-            def escapedPath = escapePath(filePaths[i])
+            def escapedPath = escapePath(cleanPaths[i])
             fromClause.append(" ${sqlJoinType} read_parquet('${escapedPath}') ${alias}")
             fromClause.append(" ON t1.\"${escapedKey}\" = ${alias}.\"${escapedKey}\"")
         }

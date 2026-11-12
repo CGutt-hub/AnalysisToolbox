@@ -12,7 +12,6 @@ process NATIVE_CHANNEL_L1 {
         path("${id}_*.parquet"), emit: signal
 
     exec:
-        // Fail-fast input validation
         if (!id || id.toString().trim().isEmpty()) {
             throw new IllegalArgumentException("[NATIVE_CHANNEL] FATAL: Participant 'id' is required and cannot be null/empty.")
         }
@@ -55,6 +54,7 @@ process NATIVE_CHANNEL_L1 {
 
         def SqlUtils            = null
         def BaseFileSystemUtils = null
+        def SNU                 = null
 
         try {
             def gcl = new GroovyClassLoader(Thread.currentThread().contextClassLoader)
@@ -84,8 +84,14 @@ process NATIVE_CHANNEL_L1 {
                 moduleDir.resolve('../../lib/base/BaseFileSystemUtils.groovy').toFile()
             ].find { java.io.File candidateFile -> candidateFile.exists() }
 
+            def namingUtilsFile = [
+                moduleDir.resolve('../lib/SignalNamingUtils.groovy').toFile(),
+                moduleDir.resolve('../../lib/SignalNamingUtils.groovy').toFile()
+            ].find { java.io.File candidateFile -> candidateFile && candidateFile.exists() }
+
             if (!sqlUtilsFile) throw new java.io.FileNotFoundException("[NATIVE_CHANNEL] Missing SqlUtils.groovy in lib tree.")
             if (!baseFsFile)  throw new java.io.FileNotFoundException("[NATIVE_CHANNEL] Missing BaseFileSystemUtils.groovy in lib tree.")
+            if (!namingUtilsFile) throw new java.io.FileNotFoundException("[NATIVE_CHANNEL] Missing SignalNamingUtils.groovy in lib tree.")
 
             if (sqlUtilsFile.parentFile.exists()) {
                 gcl.addClasspath(sqlUtilsFile.parentFile.absolutePath)
@@ -96,6 +102,7 @@ process NATIVE_CHANNEL_L1 {
 
             SqlUtils            = gcl.parseClass(sqlUtilsFile)
             BaseFileSystemUtils = gcl.parseClass(baseFsFile)
+            SNU                 = gcl.parseClass(namingUtilsFile)
 
             if (!participantLog.exists() || participantLog.length() == 0) {
                 BaseFileSystemUtils.appendLog(participantLog, "=== Participant ${currentId} L1 Processing Initialized ===")
@@ -106,7 +113,8 @@ process NATIVE_CHANNEL_L1 {
                                      .replaceAll(/^(\._|_)/, '')
                                      .replaceAll(/(?i)\.(parquet|fif|csv|tsv)$/, '')
                                      .replaceAll(/(?i)_channel$/, '')
-            def canonicalName = "${currentId}_${cleanTag}.parquet"
+            
+            def canonicalName = SNU.getTargetFilenameFromTask(currentId, task.process, "parquet")
 
             def participantSrcDir = new java.io.File(rawInpDir).getCanonicalFile()
             if (!participantSrcDir.exists() || !participantSrcDir.isDirectory()) {
@@ -144,7 +152,6 @@ process NATIVE_CHANNEL_L1 {
             }
 
             if (matchingFiles.size() > 1) {
-                // FIXED: Explicit parameter declaration 'matchedFile ->' instead of implicit 'it'
                 def matchedPaths = matchingFiles.collect { java.io.File matchedFile -> matchedFile.absolutePath }
                 def err = "[NATIVE_CHANNEL] ERROR: Ambiguous match for tag '${cleanTag}'. Multiple candidate files found: ${matchedPaths}"
                 BaseFileSystemUtils.appendLog(participantLog, "[L1] [ERROR] ${err}")

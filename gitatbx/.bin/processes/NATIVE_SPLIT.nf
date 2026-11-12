@@ -48,7 +48,7 @@ process NATIVE_SPLIT {
         ].find { java.io.File candidateFile -> candidateFile.exists() }
 
         if (!pathUtilsFile) {
-            throw new java.io.FileNotFoundException("[NATIVE_SPLIT] Missing PathUtils.groovy in lib tree.")
+            throw new java.io.FileNotFoundException("[NATIVE_SPLIT] Required utility class PathUtils.groovy missing from classpath.")
         }
 
         if (pathUtilsFile.parentFile.exists()) {
@@ -59,5 +59,6 @@ process NATIVE_SPLIT {
         target_id = target_id_val ? target_id_val.toString().trim() : params.project_name.toString().trim()
 
         def PathUtils = gcl.parseClass(pathUtilsFile)
+
         PathUtils.runSplit(moduleDir, task, params, context_path, full_pattern, lvl)
 }
