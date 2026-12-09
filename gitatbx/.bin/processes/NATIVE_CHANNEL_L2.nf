@@ -12,6 +12,7 @@ process NATIVE_CHANNEL_L2 {
 
     input:
         val participant_path
+        val file_suffix
 
     output:
         path("*.parquet"), emit: signal
@@ -58,6 +59,14 @@ process NATIVE_CHANNEL_L2 {
 
         BaseFileSystemUtils.appendLog(mainLog, "[L2] [INFO] [NATIVE_CHANNEL_L2] === Cohort Channel Initialized ===")
 
+        def suffixStr = file_suffix ? file_suffix.toString().trim() : ""
+        if (!suffixStr) {
+            def errMsg = "Step 1 Failed: Missing required 'file_suffix' selector (e.g., '_master', '_primary_correlation_matrix')."
+            BaseFileSystemUtils.appendLog(mainLog, "[L2] [ERROR] [NATIVE_CHANNEL_L2] ${errMsg}")
+            throw new IllegalArgumentException("[NATIVE_CHANNEL_L2] ${errMsg}")
+        }
+        def targetEnding = suffixStr.endsWith(".parquet") ? suffixStr : "${suffixStr}.parquet"
+
         def rawPath = participant_path.first()
         def parentDir = new java.io.File(rawPath.toString())
         if (!parentDir.isAbsolute()) {
@@ -83,10 +92,14 @@ process NATIVE_CHANNEL_L2 {
         List<String> resolvedFiles = []
         participantDirs.each { pDir ->
             def matchingFiles = pDir.listFiles({ _dir, name ->
-                name.endsWith("_master.parquet") && name.startsWith("${projectNameVal}_")
+                name.endsWith(targetEnding) && name.startsWith("${projectNameVal}_")
             } as java.io.FilenameFilter)
 
-            if (matchingFiles != null && matchingFiles.length > 0) {
+            if (matchingFiles != null && matchingFiles.length > 1) {
+                def errMsg = "Step 1 Failed: Ambiguous match in '${pDir.name}' for '*${targetEnding}': found ${matchingFiles.collect { f -> f.name }}."
+                BaseFileSystemUtils.appendLog(mainLog, "[L2] [ERROR] [NATIVE_CHANNEL_L2] ${errMsg}")
+                throw new IllegalStateException("[NATIVE_CHANNEL_L2] ${errMsg}")
+            } else if (matchingFiles != null && matchingFiles.length == 1) {
                 resolvedFiles.add(matchingFiles[0].absolutePath)
             }
         }
@@ -94,20 +107,18 @@ process NATIVE_CHANNEL_L2 {
         List<String> cleanFiles = TM.validateInputs(resolvedFiles)
 
         if (cleanFiles != null && !cleanFiles.isEmpty()) {
-            BaseFileSystemUtils.appendLog(mainLog, "[L2] [INFO] [NATIVE_CHANNEL_L2] Step 1 Complete: Validation probe succeeded (${cleanFiles.size()} master files resolved).")
+            BaseFileSystemUtils.appendLog(mainLog, "[L2] [INFO] [NATIVE_CHANNEL_L2] Step 1 Complete: Validation probe succeeded (${cleanFiles.size()} '*${targetEnding}' files resolved).")
         } else {
-            def errMsg = "Step 1 Failed: Validation probe reported missing master files (*_master.parquet) in participant root directories."
+            def errMsg = "Step 1 Failed: Validation probe reported missing files matching '*${targetEnding}' in participant root directories."
             BaseFileSystemUtils.appendLog(mainLog, "[L2] [ERROR] [NATIVE_CHANNEL_L2] ${errMsg}")
             throw new IllegalStateException("[NATIVE_CHANNEL_L2] ${errMsg}")
         }
 
         BaseFileSystemUtils.appendLog(mainLog, "[L2] [INFO] [NATIVE_CHANNEL_L2] Step 2: Probing cohort concatenation and ID injection...")
 
-        // Signal-orientierte Benennung über SNU
         def outputFileName = SNU.getCohortFilenameFromTask(projectNameVal, task.process, "parquet")
         def localDest      = new java.io.File(task.workDir.toFile(), outputFileName)
 
-        // Integriert die ID aus dem Dateinamen und konkateniert die Teilnehmer-Masterdateien
         String execError = TM.executeCohortConcatenation(cleanFiles, localDest.absolutePath, "id")
 
         if (execError == null) {

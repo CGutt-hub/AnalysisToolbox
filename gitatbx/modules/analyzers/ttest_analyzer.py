@@ -1,40 +1,63 @@
 """T-Test Analyzer — Independent, paired, Welch's, and one-sample t-tests on epoched data."""
-import polars as pl
-import numpy as np
-import sys
 import os
-from scipy.stats import ttest_ind, ttest_rel, ttest_1samp
+import sys
+import numpy as np
+import polars as pl
+from scipy.stats import ttest_1samp, ttest_ind, ttest_rel
 
 _META = {'condition', 'epoch_id', 'time', 'sfreq', 'id'}
+
 
 def _fl(v: object) -> float:
     return float(f"{v}")
 
+
 def _sig(p: float) -> str:
-    if p < 0.001: return "***"
-    elif p < 0.01: return "**"
-    elif p < 0.05: return "*"
+    if p < 0.001:
+        return "***"
+    elif p < 0.01:
+        return "**"
+    elif p < 0.05:
+        return "*"
     return "ns"
 
-def ttest_analyze(ip: str, test_type: str = 'independent', equal_var: bool = True, transform: str = None, cols: str | list[str] = None) -> str:
+
+def ttest_analyze(
+    ip: str,
+    test_type: str = 'independent',
+    equal_var: bool = True,
+    transform: str | None = None,
+    cols: str | list[str] | None = None,
+) -> str:
     if not os.path.exists(ip):
         print(f"[ttest] ERROR: File not found: {ip}")
         sys.exit(1)
-        
+
     print(f"[ttest] T-test ({test_type}): {ip}")
     df = pl.read_parquet(ip)
 
     all_num_cols = [c for c in df.columns if c not in _META and df[c].dtype.is_numeric()]
 
-    target_cols = []
+    target_cols: list[str] = []
     if cols:
         raw_cols = cols if isinstance(cols, list) else [c.strip(" '\"\\") for c in str(cols).split(',') if c.strip(" '\"\\")]
+        missing_requested: list[str] = []
         for c in raw_cols:
-            if c in ('correlation', 'all') and c not in df.columns:
+            if c == 'all' and c not in df.columns:
                 target_cols.extend(all_num_cols)
             elif c in df.columns and c not in _META and df[c].dtype.is_numeric():
                 target_cols.append(c)
-        seen = set()
+            else:
+                missing_requested.append(c)
+
+        if missing_requested and not target_cols:
+            print(
+                f"[ttest] ERROR: Requested column(s) {missing_requested} not found as numeric non-meta columns in {ip}. "
+                f"Available numeric columns: {all_num_cols}"
+            )
+            sys.exit(1)
+
+        seen: set[str] = set()
         target_cols = [x for x in target_cols if not (x in seen or seen.add(x))]
     else:
         target_cols = all_num_cols
@@ -74,7 +97,7 @@ def ttest_analyze(ip: str, test_type: str = 'independent', equal_var: bool = Tru
         b_raw = df_b[ch].drop_nulls().to_numpy()
         a = a_raw[~np.isnan(a_raw)]
         b = b_raw[~np.isnan(b_raw)]
-        
+
         if len(a) < 2 or len(b) < 2:
             continue
 
@@ -104,10 +127,16 @@ def ttest_analyze(ip: str, test_type: str = 'independent', equal_var: bool = Tru
 
     sig_count = sum(1 for r in results if r['p'] < 0.05) if results else 0
     print(f"[ttest] Processed {len(results)} channels, {sig_count} significant")
-    print(out_file) 
+    print(out_file)
     return out_file
 
-def _one_sample_ttest(df: pl.DataFrame, ip: str, transform: str = None, target_cols: list[str] = None) -> str:
+
+def _one_sample_ttest(
+    df: pl.DataFrame,
+    ip: str,
+    transform: str | None = None,
+    target_cols: list[str] | None = None,
+) -> str:
     num_cols = target_cols if target_cols is not None else [c for c in df.columns if c not in _META and df[c].dtype.is_numeric()]
     base = os.path.splitext(os.path.basename(ip))[0]
     out_file = f"{base}_ttest.parquet"
@@ -122,23 +151,31 @@ def _one_sample_ttest(df: pl.DataFrame, ip: str, transform: str = None, target_c
     for ch in num_cols:
         data_raw = df[ch].drop_nulls().to_numpy()
         data = data_raw[~np.isnan(data_raw)]
-        
+
         if len(data) < 2:
             continue
-            
+
         if transform == "abs":
             data = np.abs(data)
         elif transform == "fisher_z":
+            if np.any(np.abs(data) > 1.0 + 1e-9):
+                print(
+                    f"[ttest] ERROR: fisher_z transform requires correlation values in [-1, 1], "
+                    f"but column '{ch}' in {ip} has range [{float(np.min(data)):.4g}, {float(np.max(data)):.4g}]."
+                )
+                sys.exit(1)
             data = np.clip(data, -0.999999, 0.999999)
             data = 0.5 * np.log((1 + data) / (1 - data))
 
-        t_stat, p_val = ttest_1samp(data, popmean=0)
-        if np.isnan(t_stat) or np.isnan(p_val):
+        res = ttest_1samp(data, popmean=0)
+        t_stat = _fl(res[0])
+        p_val = _fl(res[1])
+        if not (np.isfinite(t_stat) and np.isfinite(p_val)):
             continue
 
         results.append({
-            'channel': ch, 'test_type': 'one_sample', 't': round(float(t_stat), 4),
-            'p': round(float(p_val), 5), 'transform': transform or 'none', 'sig': _sig(p_val),
+            'channel': ch, 'test_type': 'one_sample', 't': round(t_stat, 4),
+            'p': round(p_val, 5), 'transform': transform or 'none', 'sig': _sig(p_val),
         })
 
     result_df = pl.DataFrame(results) if results else pl.DataFrame([], schema={'channel': pl.String, 'test_type': pl.String, 't': pl.Float64, 'p': pl.Float64, 'transform': pl.String, 'sig': pl.String})
@@ -146,8 +183,9 @@ def _one_sample_ttest(df: pl.DataFrame, ip: str, transform: str = None, target_c
 
     sig_count = sum(1 for r in results if r['p'] < 0.05) if results else 0
     print(f"[ttest] Processed {len(results)} channels, {sig_count} significant")
-    print(out_file) 
+    print(out_file)
     return out_file
+
 
 if __name__ == '__main__':
     args = sys.argv[1:]
@@ -167,13 +205,13 @@ if __name__ == '__main__':
     while i < len(args):
         arg = args[i]
         if arg in ('--transform', '-t') and i + 1 < len(args):
-            transform = args[i+1]
+            transform = args[i + 1]
             i += 2
         elif arg in ('--equal_var', '--equal-var') and i + 1 < len(args):
-            equal_var = args[i+1].lower() not in ('0', 'false', 'no')
+            equal_var = args[i + 1].lower() not in ('0', 'false', 'no')
             i += 2
         elif arg in ('--test_type', '--test-type') and i + 1 < len(args):
-            test_type = args[i+1].lower()
+            test_type = args[i + 1].lower()
             i += 2
         elif arg.lower() in valid_test_types:
             test_type = arg.lower()

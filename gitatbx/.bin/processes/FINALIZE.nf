@@ -58,7 +58,7 @@ process FINALIZE {
             }
             def samplePath = firstMaster.toString()
             def sampleName = new java.io.File(samplePath).name
-            
+
             def prefix     = "${projectNameVal}_"
             if (!sampleName.startsWith(prefix)) {
                 throw new IllegalArgumentException("[${processTag}] CRITICAL: Input file '${sampleName}' violates strict naming convention.")
@@ -82,7 +82,7 @@ process FINALIZE {
         }
 
         File targetLogFile = new java.io.File(binDir, logFileName)
-        
+
         File globalBinDir  = new java.io.File(targetRootDir, "../../.bin")
         if (!globalBinDir.exists()) {
             globalBinDir.mkdirs()
@@ -98,29 +98,50 @@ process FINALIZE {
         }
 
         BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 1/2: Probing input signals validation...")
-        
+
         def safeMaster = master_signals instanceof List ? master_signals.flatten() : [master_signals]
+        def safeCopy   = (copy_signals instanceof List ? copy_signals.flatten() : (copy_signals ? [copy_signals] : [])).findAll { item -> item != null }
         def safeSync   = sync_triggers instanceof List ? sync_triggers.flatten() : (sync_triggers ? [sync_triggers] : [])
 
         def cleanMaster = FU.validateSignals(safeMaster, 12L)
+        def cleanCopy   = safeCopy.isEmpty() ? [] : FU.validateSignals(safeCopy, 12L)
         def cleanSync   = lvlUpper == "L2" ? [] : FU.validateSignals(safeSync, 12L)
 
-        if (cleanMaster.isEmpty() || (lvlUpper == "L1" && cleanSync.isEmpty())) {
-            BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [ERROR] [${processTag}] [FINALIZATION] Step 1/2 Failed: Validation probe reported missing master signal or sync trigger files.")
+        if (cleanMaster.isEmpty() || (lvlUpper == "L1" && cleanSync.isEmpty()) || (!safeCopy.isEmpty() && cleanCopy.size() < safeCopy.size())) {
+            BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [ERROR] [${processTag}] [FINALIZATION] Step 1/2 Failed: Validation probe reported missing master, copy, or sync trigger files.")
             throw new IllegalStateException("[${processTag}] Step 1 Failed: Signal validation probe failed for ${pidStr}.")
         }
 
-        // Kopiert die Masterdatei direkt ins Root des Teilnehmerordners, damit L2 sie sofort findet
+        // Kopiert Master- und Copy-Signale ins Root des Zielordners, damit L2 sie generisch per Suffix findet
+        def publishedNames = new java.util.HashSet()
         cleanMaster.each { masterFilePath ->
             def srcFile = new java.io.File(masterFilePath.toString())
             if (srcFile.exists()) {
                 def destFile = new java.io.File(targetRootDir, srcFile.name)
                 java.nio.file.Files.copy(srcFile.toPath(), destFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                publishedNames.add(srcFile.name)
                 BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Published master file to root: ${destFile.name}")
             }
         }
 
-        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 1/2 Complete: Validation probe succeeded (${cleanMaster.size()} master validated).")
+        def matchingCopy = (lvlUpper == "L1")
+            ? cleanCopy.findAll { copyFilePath ->
+                def fn = new java.io.File(copyFilePath.toString()).name
+                fn.startsWith("${pidStr}_") || fn.startsWith("${pidStr}.") || fn.startsWith("${pidStr}-")
+            }
+            : cleanCopy
+
+        matchingCopy.each { copyFilePath ->
+            def srcFile = new java.io.File(copyFilePath.toString())
+            if (srcFile.exists() && !publishedNames.contains(srcFile.name)) {
+                def destFile = new java.io.File(targetRootDir, srcFile.name)
+                java.nio.file.Files.copy(srcFile.toPath(), destFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                publishedNames.add(srcFile.name)
+                BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Published copy signal to root: ${destFile.name}")
+            }
+        }
+
+        BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] [FINALIZATION] Step 1/2 Complete: Validation probe succeeded (${cleanMaster.size()} master, ${matchingCopy.size()} copy validated).")
 
         if (FU.removeLockFile(binDir)) {
             BaseFileSystemUtils.appendLog(targetLogFile, "[${lvl}] [INFO] [${processTag}] Gracefully removed log lock file for ${pidStr}")
@@ -136,19 +157,19 @@ process FINALIZE {
 
         def gitRoot = FU.findGitRoot(BaseGitUtils, launchDir)
         if (gitRoot != null) {
-            def commitMsg = (lvlUpper == "L1") ? 
-                            "autosync: finalize participant ${pidStr} L1 outputs" : 
+            def commitMsg = (lvlUpper == "L1") ?
+                            "autosync: finalize participant ${pidStr} L1 outputs" :
                             "autosync: finalize cohort ${projectNameVal} L2 outputs"
-                            
+
             try {
                 def executor = java.util.concurrent.Executors.newSingleThreadExecutor()
                 def future = executor.submit({
                     return FU.executeGitSync(BaseGitUtils, gitRoot, targetRelPath, commitMsg)
                 } as java.util.concurrent.Callable)
-                
+
                 def gitRes = future.get(5, java.util.concurrent.TimeUnit.SECONDS)
                 executor.shutdownNow()
-                
+
                 if (gitRes.success) {
                     BaseFileSystemUtils.appendLog(globalLog, "[${lvl}] [INFO] [${processTag}] Git sync completed for ${pidStr}")
                 } else {
