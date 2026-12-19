@@ -37,8 +37,13 @@ authors = [
   { name = "Cagatay Özcan Jagiello Gutt" }
 ]
 
+# gitatbx_studio (the GUI) imports PyQt5; it was previously undeclared,
+# so a fresh `pip install GitAtbx` could not start the studio.
+[project.optional-dependencies]
+gui = ["PyQt5>=5.15"]
+
 [project.urls]
-Repository = "https://github.com/CagatayGutt/AnalysisToolbox"
+Repository = "https://github.com/CGutt-hub/AnalysisToolbox"
 
 [project.scripts]
 gitatbx = "gitatbx.cli:main"
@@ -48,15 +53,16 @@ include = ["gitatbx*"]
 
 [tool.setuptools.package-data]
 gitatbx = [
-  "templates/*.nf",
-  "templates/*.config",
+  ".bin/*.config",
+  ".bin/conf/*.config",
+  ".bin/lib/*.groovy",
+  ".bin/processes/*.nf",
+  ".bin/workflows/*.nf",
+  "gitatbx_studio/*.py",
   "modules/analyzers/*.py",
   "modules/processors/*.py",
   "modules/readers/*.py",
   "modules/utils/*.py",
-  "bin/*.py",
-  "bin/*.nf",
-  "bin/*.config",
   "utils/*.ps1",
   "utils/*.sh",
   "utils/*.py",
