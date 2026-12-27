@@ -141,3 +141,23 @@ The `modules/` folder is a curated but non-exhaustive starting collection of com
 
 **Cagatay Özcan Jagiello Gutt** — Lead Developer
 ORCID: https://orcid.org/0000-0002-1774-532X
+
+## Design
+
+![AnalysisToolbox icon](icon.svg)
+
+Matte-black Gothic design system (shared across Cagatay's tools, 2026-12-27):
+pointed-arch motif, serif display type (Georgia fallback), small radii (2–6 px).
+
+| Token | Value | Role |
+|---|---|---|
+| `--bg` | `#0a0a0c` | page background |
+| `--surface` | `#16161a` | cards / panels |
+| `--border` | `#2b2b31` | hairlines |
+| `--text` | `#e9e3d3` | primary text (warm parchment) |
+| `--muted` | `#a39c8c` | secondary text |
+| `--gold` | `#c9a227` | primary accent |
+| `--copper` | `#b87333` | secondary accent / hover |
+| `--silver` | `#c7c9d1` | tertiary accent |
+
+No web UI in this repo; the tokens apply to future reports/dashboards and the icon above.
